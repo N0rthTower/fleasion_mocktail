@@ -3460,7 +3460,7 @@ class RobloxExitMonitor(QObject):
                     and self._proxy_master is not None
                     and proxy_features_enabled
                 ):
-                    if self.env_lifecycle is not None:
+                    if self.env_lifecycle is not None and not self.env_lifecycle.owns_player:
                         run_in_thread(self.env_lifecycle.handle_adopted_player_launch)(exe_path)
                 elif self._proxy_master is not None and proxy_features_enabled:
                     run_in_thread(self._proxy_master.refresh_and_restart_roblox)(exe_path)
@@ -3872,6 +3872,19 @@ def _request_running_instance_launch(target: str, timeout_ms: int = 5000) -> boo
 def _launch_roblox_uri_for_instance(tray: SystemTray, target: str) -> bool:
     """Launch a URI through the active proxy mode."""
     if sys.platform.startswith('linux'):
+        config = tray.config_manager
+        lifecycle = getattr(getattr(tray, 'roblox_monitor', None), 'env_lifecycle', None)
+        if (
+            lifecycle is not None
+            and getattr(config, 'proxy_mode', 'hosts') == 'env'
+            and getattr(config, 'proxy_features_enabled', False)
+        ):
+            # Route through the Env Proxy lifecycle so Mocktail starts with
+            # Fleasion's CA patched and proxy environment armed, and so the
+            # URI (e.g. a subplace join target) is preserved across the
+            # synthetic relaunch instead of being dropped.
+            exe_path = _linux_client_launch_path()
+            return lifecycle.handle_adopted_player_launch(exe_path, target)
         # Flatpak supplies Fleasion's Env Proxy variables to the selected client while the
         # proxy is active; do not replace a one-time URI with a synthetic launch.
         return launch_as_standard_user(target)
@@ -4674,19 +4687,23 @@ def main():
     else:
 
         def _relaunch_env_player(
-            _proxy_url: str,
-            _target: str | None,
-            _force: bool,
-            _cancel_event: threading.Event,
-            _source_exe_path: Path | None,
-            _player_already_stopped: bool,
+            proxy_url: str,
+            target: str | None,
+            force: bool,
+            cancel_event: threading.Event,
+            source_exe_path: Path | None,
+            player_already_stopped: bool,
         ) -> bool:
-            log_buffer.log(
-                'Launcher',
-                'Linux client Env Proxy is supplied by the client launcher; '
-                'synthetic relaunch skipped',
+            from .utils.platform_linux import relaunch_roblox_with_proxy_env
+
+            return relaunch_roblox_with_proxy_env(
+                proxy_url,
+                target,
+                force=force,
+                cancel_event=cancel_event,
+                source_exe_path=source_exe_path,
+                player_already_stopped=player_already_stopped,
             )
-            return False
 
         _terminate_env_player = terminate_roblox
 
@@ -4981,6 +4998,13 @@ def main():
     def _handle_auth_check_complete(found: bool, details: dict):
         nonlocal _auth_prompt_shown
         if found or _auth_prompt_shown:
+            return
+        if config_manager.suppress_auth_cookie_warning:
+            log_buffer.log(
+                'Auth',
+                'Skipping Roblox login token warning dialog (suppressed by user setting)',
+            )
+            _auth_prompt_shown = True
             return
         _auth_prompt_shown = True
         if sys.platform == 'darwin':

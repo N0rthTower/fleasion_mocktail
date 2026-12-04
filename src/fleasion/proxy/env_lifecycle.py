@@ -10,6 +10,21 @@ from typing import Callable
 
 from ..utils.logging import log_buffer
 
+try:
+    from ..utils.linux_clients import MOCKTAIL_CLIENT
+    from ..utils.platform_linux import get_selected_linux_client_installation
+except (ImportError, OSError):  # pragma: no cover - Linux-only helper
+    MOCKTAIL_CLIENT = None
+    get_selected_linux_client_installation = None
+
+
+def _is_windows_path(path: Path | None) -> bool:
+    """Return True when *path* looks like a Windows filesystem path."""
+    if path is None:
+        return False
+    text = str(path)
+    return len(text) >= 2 and text[1] == ':' and text[2:3] in {'/', '\\'}
+
 
 def _is_gdk_repair_path(path: Path) -> bool:
     """Avoid importing Windows-only process helpers on non-Windows builds."""
@@ -134,6 +149,16 @@ class EnvProxyLifecycleController:
             return False
         intentional_relaunch_marked = False
         try:
+            # If we already own a player from an earlier adopted launch, do not
+            # start a second lifecycle.  This can happen when the status monitor
+            # ticks again while the first launch's synthetic relaunch is still
+            # in progress (Mocktail is being terminated and restarted).
+            if self._owned_identity() is not None:
+                log_buffer.log(
+                    'Launcher',
+                    'Env Proxy Player launch skipped: already owning a player',
+                )
+                return False
             if player_already_stopped:
                 # The macOS URI watcher already issued SIGKILL.  Mark the exit
                 # before any preparation/replay work so the slower status timer
@@ -203,7 +228,33 @@ class EnvProxyLifecycleController:
             # has consumed the in-memory target by this point; never retain it
             # for later CA-repair attempts.
             launch_target = None
-            return self._monitor_owned_player(Path(current_exe), relaunch_on_repair=True)
+
+            # Mocktail native clients connect to Fleasion's proxy directly via
+            # their integrations.fleasion config, so once they are running with
+            # proxy environment the CA bundle can simply be patched in place —
+            # relaunching Mocktail on every CA change causes the client to be
+            # killed and restarted repeatedly, which breaks interception.
+            _is_mocktail_native = False
+            if (
+                sys.platform.startswith('linux')
+                and not _is_windows_path(Path(current_exe))
+                and get_selected_linux_client_installation is not None
+                and MOCKTAIL_CLIENT is not None
+            ):
+                try:
+                    _installation = get_selected_linux_client_installation()
+                    if (
+                        _installation is not None
+                        and _installation.key == MOCKTAIL_CLIENT.key
+                        and not _installation.client.is_flatpak
+                    ):
+                        _is_mocktail_native = True
+                except Exception:
+                    _installation = None
+            relaunch_on_repair = False if _is_mocktail_native else True
+            return self._monitor_owned_player(
+                Path(current_exe), relaunch_on_repair=relaunch_on_repair
+            )
         except Exception as exc:
             log_buffer.log(
                 'Launcher',
@@ -227,11 +278,33 @@ class EnvProxyLifecycleController:
             player_already_stopped=True,
         )
 
-    def handle_adopted_player_launch(self, exe_path: Path | None = None) -> bool:
-        """Monitor a package-activated Player without synthetic relaunch."""
+    def handle_adopted_player_launch(
+        self,
+        exe_path: Path | None = None,
+        launch_target: str | None = None,
+    ) -> bool:
+        """Monitor a package-activated Player without synthetic relaunch.
+
+        On Linux native clients (Mocktail), the Roblox engine loads cacert.pem
+        at startup and does not inherit proxy environment variables from
+        systemd drop-ins.  After patching the CA, the client is relaunched with
+        proxy environment variables so the engine starts with Fleasion's CA
+        and routes traffic through the Env Proxy.  Any ``launch_target`` (for
+        example a Roblox subplace URI) is preserved across the relaunch.
+        """
         if not self._enabled() or not self._operation_lock.acquire(blocking=False):
             return False
         try:
+            # If we already own a player from an earlier adopted launch, do not
+            # start a second lifecycle.  This can happen when the status monitor
+            # ticks again while the first launch's synthetic relaunch is still
+            # in progress (Mocktail is being terminated and restarted).
+            if self._owned_identity() is not None:
+                log_buffer.log(
+                    'Launcher',
+                    'Env Proxy adopted launch skipped: already owning a player',
+                )
+                return False
             if not self._proxy_master.wait_for_env_proxy_ready(timeout=15.0):
                 log_buffer.log('Launcher', 'Env Proxy adopted launch skipped: proxy did not become ready')
                 return False
@@ -260,14 +333,73 @@ class EnvProxyLifecycleController:
                 'Certificate',
                 'Env Proxy adopted Player ownership assigned; CA monitoring started',
             )
-            # The initial Xbox/GDK package activation already supplied the
-            # environment, so it must not be synthetically relaunched. If the
-            # package overwrites cacert.pem later, however, an in-place write
-            # loses immediately; repair through package-aware activation so
-            # the next process starts with the prepared CA.
-            gdk_repair_relaunch = _is_gdk_repair_path(Path(current_exe))
+
+            # On Linux native clients (Mocktail), relaunch immediately so the
+            # Roblox engine starts with Fleasion's CA in cacert.pem and routes
+            # traffic through the Env Proxy.  Mocktail ignores system proxy env
+            # vars (use_system_proxy: false) and uses its own Fleasion
+            # integration connecting directly to the local proxy port.  Windows
+            # GDK paths are excluded: they are handled by bounded CA-repair
+            # relaunches during monitoring instead.
+            _installation = (
+                get_selected_linux_client_installation()
+                if get_selected_linux_client_installation is not None
+                else None
+            )
+            _is_mocktail_native = (
+                _installation is not None
+                and _installation.key == MOCKTAIL_CLIENT.key
+                and not _installation.client.is_flatpak
+                and sys.platform.startswith('linux')
+                and not _is_windows_path(exe_path)
+            )
+            if _is_mocktail_native:
+                self._prepare_custom_fflags_for_relaunch()
+                self._mark_intentional_relaunch()
+                try:
+                    relaunched = self._relaunch_player(
+                        self._proxy_master.roblox_env_proxy_url(),
+                        launch_target,
+                        True,
+                        self._cancel_event,
+                        Path(current_exe),
+                        False,
+                    )
+                finally:
+                    self._finish_intentional_relaunch()
+                if not relaunched:
+                    log_buffer.log('Launcher', 'Env Proxy adopted Player relaunch failed')
+                    return False
+                # Wait briefly for the Mocktail process to appear so ownership
+                # assignment reflects a real process identity. Without this,
+                # _mark_owned may set _owned_player_identity to None if Mocktail
+                # hasn't started yet, which would let the status monitor trigger
+                # a second synthetic launch (the double-launch bug).
+                for _ in range(40):
+                    if self._get_player_identity() is not None:
+                        break
+                    time.sleep(0.05)
+                self._mark_owned(True)
+                log_buffer.log(
+                    'Certificate',
+                    'Env Proxy adopted Player relaunched with proxy environment',
+                )
+
+            # Relaunch on CA repair for GDK (Windows package activation uses
+            # bounded repair relaunches during monitoring).  Mocktail native
+            # clients connect to Fleasion's proxy directly via their
+            # integrations.fleasion config, so once they are running with proxy
+            # environment the CA bundle can simply be patched in place —
+            # relaunching Mocktail on every CA change causes the client to be
+            # killed and restarted repeatedly, which breaks interception.
+            relaunch_on_repair = (
+                False if _is_mocktail_native else _is_gdk_repair_path(Path(current_exe))
+            )
+
             return self._monitor_owned_player(
-                Path(current_exe), relaunch_on_repair=gdk_repair_relaunch
+                Path(current_exe),
+                relaunch_on_repair=relaunch_on_repair,
+                launch_target=launch_target,
             )
 
         except Exception as exc:

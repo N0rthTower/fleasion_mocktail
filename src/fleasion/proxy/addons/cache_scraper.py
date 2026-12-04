@@ -144,6 +144,22 @@ def _normalize_asset_id(asset_id):
     return asset_id
 
 
+def _get_asset_id(item: dict):
+    """Extract asset ID from a batch item.
+
+    Some clients (e.g. Mocktail) nest the asset ID under ``asset.assetId``
+    rather than at the top level.  Check both.
+    """
+    if not isinstance(item, dict):
+        return None
+    aid = item.get('assetId')
+    if aid is None:
+        asset = item.get('asset')
+        if isinstance(asset, dict):
+            aid = asset.get('assetId')
+    return _normalize_asset_id(aid)
+
+
 def creator_game_base_paths(creator_id: int, creator_type: int, limit: int) -> list[str]:
     """Return games.roblox.com paths for a creator using a Roblox-supported page size."""
     if creator_type == 1:
@@ -165,7 +181,7 @@ def _build_texpack_request_slot_map(req_json: list) -> dict[int, int]:
     for item in req_json:
         if not isinstance(item, dict):
             continue
-        aid = _normalize_asset_id(item.get('assetId'))
+        aid = _get_asset_id(item)
         if not isinstance(aid, int):
             continue
         asset_counts[aid] = asset_counts.get(aid, 0) + 1
@@ -177,7 +193,7 @@ def _build_texpack_request_slot_map(req_json: list) -> dict[int, int]:
     for item in req_json:
         if not isinstance(item, dict):
             continue
-        aid = _normalize_asset_id(item.get('assetId'))
+        aid = _get_asset_id(item)
         if not isinstance(aid, int) or aid in texpack_ids:
             continue
         if asset_counts.get(aid, 0) > 1 and (
@@ -194,7 +210,7 @@ def _build_texpack_request_slot_map(req_json: list) -> dict[int, int]:
     for idx, item in enumerate(req_json):
         if not isinstance(item, dict):
             continue
-        aid = _normalize_asset_id(item.get('assetId'))
+        aid = _get_asset_id(item)
         if not isinstance(aid, int) or aid not in texpack_ids:
             continue
         slot_quality = _decode_texpack_slot_quality(item)
@@ -436,6 +452,13 @@ class CacheScraper:
         except Exception:
             return
 
+        # Roblox's /assets/batch endpoint returns/wraps bodies as
+        # {"assets": [...]} rather than a top-level list on some clients.
+        # Normalize to a list so the rest of the logic works unchanged.
+        if isinstance(req_json, dict) and isinstance(req_json.get('assets'), list):
+            req_json = req_json['assets']
+        if isinstance(res_json, dict) and isinstance(res_json.get('assets'), list):
+            res_json = res_json['assets']
         if not isinstance(req_json, list) or not isinstance(res_json, list):
             return
 
@@ -449,9 +472,11 @@ class CacheScraper:
         with self._lock:
             generation = self._work_generation
             for idx, item in enumerate(req_json):
-                if not isinstance(item, dict) or 'assetId' not in item:
+                if not isinstance(item, dict):
                     continue
-                asset_id = item['assetId']
+                asset_id = _get_asset_id(item)
+                if asset_id is None:
+                    continue
                 if idx >= len(res_json):
                     continue
                 res_item = res_json[idx]
@@ -461,10 +486,6 @@ class CacheScraper:
                 asset_type = res_item.get('assetTypeId')
                 if location is None:
                     continue
-                # Roblox often omits assetTypeId on the 2nd and 3rd slots of a
-                # TexturePack batch (all share the same assetId).  Fall back to
-                # whatever type we already recorded for this assetId in a prior
-                # iteration of this same batch.
                 if asset_type is None:
                     asset_type = self.cache_logs.get(asset_id, {}).get('assetTypeId')
                 if asset_type is None:
@@ -490,11 +511,6 @@ class CacheScraper:
                         new_meta = (int(asset_id), int(_slot), int(_qual))
                         self._url_to_texpack_slot.setdefault(base_url, set()).add(new_meta)
                 # Skip if this exact CDN URL is already registered.
-                # Previously this was keyed by asset_id alone, which meant only
-                # the FIRST batch entry for a given assetId was tracked — silently
-                # dropping all subsequent texture slots (normal, metalness,
-                # roughness…) that Roblox requests by sending the same assetId
-                # multiple times with different requestedBuildType values.
                 if base_url in self._url_to_asset:
                     continue
                 if asset_id not in self.cache_logs:

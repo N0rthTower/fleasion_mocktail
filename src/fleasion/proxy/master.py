@@ -3839,7 +3839,12 @@ def check_and_patch_running_roblox_ca(exe_path: 'Path') -> bool:
         from ..utils.platform_linux import find_roblox_resource_dirs
 
         dirs = find_roblox_resource_dirs(include_studio=False)
-        roblox_dir = dirs[0] if dirs else exe_path.parent
+        # For Mocktail, the active payload's assets/ssl/cacert.pem is the
+        # bundle used at runtime.  Prefer payload dirs over asset_overlay/ exe.
+        payload_dirs = [d for d in dirs if 'payloads' in str(d)]
+        other_dirs = [d for d in dirs if 'payloads' not in str(d)]
+        ordered_dirs = payload_dirs + other_dirs
+        roblox_dir = ordered_dirs[0] if ordered_dirs else exe_path.parent
     else:
         roblox_dir = exe_path.parent
     ssl_dir = roblox_dir / 'ssl'
@@ -3976,7 +3981,7 @@ class ProxyMaster:
 
         # Singleton addon instances - GUI holds references to these directly
         self.cache_scraper = CacheScraper(self.cache_manager)
-        self.cache_scraper.set_enabled(False)
+        self.cache_scraper.set_enabled(self.config_manager.cache_scraper_enabled)
 
         # Wire scraper into cache_manager for private asset downloads
         self.cache_manager.set_scraper(self.cache_scraper)
@@ -4126,6 +4131,13 @@ class ProxyMaster:
         if armed:
             self._linux_env_proxy_override_client_key = client_key
             self._sober_env_proxy_override_active = client_key == 'sober'
+            # Patch Mocktail's cacert.pem with Fleasion's CA so Mocktail can
+            # verify its Roblox installation even when launched directly by the
+            # user, before Fleasion detects the player process.  On Linux the
+            # exe_path is only a fallback; resource dirs are discovered via
+            # find_roblox_resource_dirs, so any path works here.
+            if client_key == 'mocktail':
+                check_and_patch_running_roblox_ca(Path('/'))
         return bool(armed)
 
     def _clear_linux_env_proxy_override(self) -> bool:
@@ -4190,7 +4202,15 @@ class ProxyMaster:
             from ..utils.platform_linux import find_roblox_resource_dirs
 
             dirs = find_roblox_resource_dirs(include_studio=False)
-            roblox_dir = dirs[0] if dirs else exe_path.parent
+            # For Mocktail, the active payload's assets/ssl/cacert.pem is the
+            # bundle used at runtime.  Prefer payload dirs over asset_overlay/
+            # exe so CA health checks reflect the bundle Mocktail actually trusts.
+            if not dirs:
+                return None
+            payload_dirs = [d for d in dirs if 'payloads' in str(d)]
+            other_dirs = [d for d in dirs if 'payloads' not in str(d)]
+            ordered_dirs = payload_dirs + other_dirs
+            roblox_dir = ordered_dirs[0] if ordered_dirs else exe_path.parent
         else:
             roblox_dir = exe_path.parent
         return roblox_dir / 'ssl' / 'cacert.pem', ca_pem
@@ -4933,7 +4953,15 @@ class ProxyMaster:
             from ..utils.platform_linux import find_roblox_resource_dirs
 
             dirs = find_roblox_resource_dirs(include_studio=False)
-            roblox_dir = dirs[0] if dirs else exe_path.parent
+            # For Mocktail, the active payload's assets/ssl/cacert.pem is the
+            # bundle used at runtime.  Prefer payload dirs over asset_overlay/
+            # exe so CA health checks reflect the bundle Mocktail actually trusts.
+            if not dirs:
+                return None
+            payload_dirs = [d for d in dirs if 'payloads' in str(d)]
+            other_dirs = [d for d in dirs if 'payloads' not in str(d)]
+            ordered_dirs = payload_dirs + other_dirs
+            roblox_dir = ordered_dirs[0] if ordered_dirs else exe_path.parent
         else:
             roblox_dir = exe_path.parent
         ca_file = roblox_dir / 'ssl' / 'cacert.pem'
@@ -5321,9 +5349,17 @@ class ProxyMaster:
             if self._hosts_installed:
                 self._stop_watchdog()  # Cancel the force-kill guard task first
                 if _use_linux_privileged_helper():
-                    from ..utils.linux_proxy_helper import stop_helper
+                    from ..utils.linux_proxy_helper import cleanup_hosts_with_pkexec, stop_helper
 
                     hosts_cleaned = stop_helper()
+                    if not hosts_cleaned:
+                        # Helper didn't stop in time; fall back to one-shot pkexec cleanup
+                        log_buffer.log(
+                            'Proxy',
+                            'Linux helper stop timed out; falling back to one-shot hosts cleanup',
+                        )
+                        hosts_cleaned = cleanup_hosts_with_pkexec()
+                    _flush_dns()  # Clear stale 127.0.0.1 cache so new connections stop coming in
                 else:
                     cleanup_details: dict = {}
                     hosts_cleaned = _remove_hosts_entries(
@@ -6173,16 +6209,30 @@ class ProxyMaster:
             # Ensure hosts file is cleaned up even if stop() wasn't called
             if self._hosts_installed:
                 self._stop_watchdog()
-                cleanup_details: dict = {}
-                hosts_cleaned = _remove_hosts_entries(
-                    set(INTERCEPT_HOSTS), error_details=cleanup_details
-                )
-                if not hosts_cleaned:
-                    log_buffer.log(
-                        'Error',
-                        'Proxy worker shutdown could not remove Fleasion hosts entries; '
-                        f'they may still redirect traffic: {cleanup_details.get("error") or "unknown cleanup failure"}',
+                if _use_linux_privileged_helper():
+                    from ..utils.linux_proxy_helper import (
+                        cleanup_hosts_with_pkexec,
+                        stop_helper,
                     )
+
+                    hosts_cleaned = stop_helper()
+                    if not hosts_cleaned:
+                        log_buffer.log(
+                            'Proxy',
+                            'Linux helper stop timed out; falling back to one-shot hosts cleanup',
+                        )
+                        hosts_cleaned = cleanup_hosts_with_pkexec()
+                else:
+                    cleanup_details: dict = {}
+                    hosts_cleaned = _remove_hosts_entries(
+                        set(INTERCEPT_HOSTS), error_details=cleanup_details
+                    )
+                    if not hosts_cleaned:
+                        log_buffer.log(
+                            'Error',
+                            'Proxy worker shutdown could not remove Fleasion hosts entries; '
+                            f'they may still redirect traffic: {cleanup_details.get("error") or "unknown cleanup failure"}',
+                        )
                 self._hosts_installed = False
                 _flush_dns()
                 if hosts_cleaned:

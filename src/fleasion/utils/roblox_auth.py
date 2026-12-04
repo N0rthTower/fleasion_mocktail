@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
 
-from .linux_clients import SOBER_CLIENT, LinuxClientInstallation
+from .linux_clients import MOCKTAIL_CLIENT, SOBER_CLIENT, LinuxClientInstallation
 from .logging import log_buffer
 from .paths import CONFIG_DIR, CONFIG_FILE, LOCAL_APPDATA, USER_HOME
 from .secure_tokens import decrypt_token, encrypt_token
@@ -27,6 +27,7 @@ except Exception:
 
 
 _SOBER_LOCAL_COOKIE_RELATIVE_PATH = Path('cookies')
+_MOCKTAIL_LOCAL_COOKIE_RELATIVE_PATH = Path('auth') / 'roblox.cookie'
 if sys.platform == 'darwin':
     ROBLOX_COOKIES_PATH = USER_HOME / 'Library' / 'Roblox' / 'RobloxCookies.dat'
 elif sys.platform.startswith('linux'):
@@ -599,8 +600,18 @@ SOBER_LOCAL_AUTH_PROVIDER = LinuxLocalAuthProvider(
     parse_payload=_parse_plaintext_roblosecurity,
     config_relative_path=_SOBER_CONFIG_RELATIVE_PATH,
 )
+MOCKTAIL_LOCAL_AUTH_PROVIDER = LinuxLocalAuthProvider(
+    client_key=MOCKTAIL_CLIENT.key,
+    source_name=MOCKTAIL_CLIENT.display_name,
+    cookie_relative_path=_MOCKTAIL_LOCAL_COOKIE_RELATIVE_PATH,
+    parse_payload=_parse_plaintext_roblosecurity,
+    config_relative_path=None,
+)
 LINUX_LOCAL_AUTH_PROVIDERS_BY_KEY: Mapping[str, LinuxLocalAuthProvider] = MappingProxyType(
-    {SOBER_LOCAL_AUTH_PROVIDER.client_key: SOBER_LOCAL_AUTH_PROVIDER}
+    {
+        SOBER_LOCAL_AUTH_PROVIDER.client_key: SOBER_LOCAL_AUTH_PROVIDER,
+        MOCKTAIL_LOCAL_AUTH_PROVIDER.client_key: MOCKTAIL_LOCAL_AUTH_PROVIDER,
+    }
 )
 
 

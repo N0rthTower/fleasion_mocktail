@@ -2508,7 +2508,12 @@ class FleasionProxy:
                     _log_entry,
                     hold=self._intercept_all_hosts and self._intercept_matches(host, path),
                 )
-                is_batch = host == ASSET_DELIVERY_HOST and b'/v1/assets/batch' in req_first
+                is_batch = host == ASSET_DELIVERY_HOST and b'/assets/batch' in req_first
+                if is_batch:
+                    log_buffer.log(
+                        'DEBUG_BATCH',
+                        f'[BATCH DETECTED] host={host} path={path}',
+                    )
                 bypass_custom_fflags = (
                     req_headers.get(_BROWSER_BYPASS_CUSTOM_FFLAGS_HEADER, b'').strip() == b'1'
                 )

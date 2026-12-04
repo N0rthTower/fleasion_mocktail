@@ -4,6 +4,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fleasion.proxy.env_lifecycle import EnvProxyLifecycleController
+from fleasion.utils.linux_clients import MOCKTAIL_CLIENT, SOBER_CLIENT, LinuxClientInstallation
+
+
+def _flat_installation():
+    return LinuxClientInstallation(
+        client=SOBER_CLIENT,
+        paths=SOBER_CLIENT.paths(home=Path('/tmp'), environ={}),
+        executable=Path('/usr/bin/flatpak'),
+    )
 
 
 class _ProxyStub:
@@ -109,7 +118,11 @@ def test_intercepted_launch_uses_source_bundle_without_waiting_for_running_playe
     ]
 
 
-def test_env_lifecycle_allows_exactly_two_ca_repair_relaunches():
+def test_env_lifecycle_allows_exactly_two_ca_repair_relaunches(monkeypatch):
+    monkeypatch.setattr(
+        'fleasion.proxy.env_lifecycle.get_selected_linux_client_installation',
+        lambda: None,
+    )
     controller, proxy, calls, _running, _identity = _controller(
         [
             {"success": False, "path": "cacert.pem"},
@@ -125,7 +138,11 @@ def test_env_lifecycle_allows_exactly_two_ca_repair_relaunches():
     assert proxy.fflag_launch_preparations == 3
 
 
-def test_lifecycle_drops_one_time_target_before_ca_repair_relaunch():
+def test_lifecycle_drops_one_time_target_before_ca_repair_relaunch(monkeypatch):
+    monkeypatch.setattr(
+        'fleasion.proxy.env_lifecycle.get_selected_linux_client_installation',
+        lambda: None,
+    )
     controller, _proxy, calls, _running, _identity = _controller(
         [{"success": False, "path": "cacert.pem"}, {"success": True}]
     )
@@ -136,7 +153,11 @@ def test_lifecycle_drops_one_time_target_before_ca_repair_relaunch():
     assert [call[1] for call in calls] == [target, None]
 
 
-def test_env_lifecycle_never_attempts_a_third_ca_repair():
+def test_env_lifecycle_never_attempts_a_third_ca_repair(monkeypatch):
+    monkeypatch.setattr(
+        'fleasion.proxy.env_lifecycle.get_selected_linux_client_installation',
+        lambda: None,
+    )
     controller, proxy, calls, running, _identity = _controller(
         [
             {"success": False, "path": "cacert.pem"},
@@ -157,8 +178,11 @@ def test_env_lifecycle_adopts_package_player_without_synthetic_relaunch():
     controller, proxy, calls, _running, _identity = _controller(
         [{"success": False, "path": "cacert.pem"}, {"success": True}]
     )
-
-    assert controller.handle_adopted_player_launch(Path("/Roblox/RobloxPlayerBeta.exe"))
+    with patch(
+        'fleasion.proxy.env_lifecycle.get_selected_linux_client_installation',
+        return_value=_flat_installation(),
+    ):
+        assert controller.handle_adopted_player_launch(Path("/Roblox/RobloxPlayerBeta.exe"))
     assert calls == []
     assert proxy.monitors == 2
     assert proxy.prepares == [

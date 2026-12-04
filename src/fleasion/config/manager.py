@@ -284,6 +284,7 @@ DEFAULT_SETTINGS = {
     'custom_fflag_actions': {},
     'linux_fflag_keybind_setup_prompted': False,
     'macos_auth_source': '',
+    'suppress_auth_cookie_warning': True,
     'upstream_transport_mode': 'auto',
     'upstream_http_connect_host': '',
     'upstream_http_connect_port': 0,
@@ -322,6 +323,7 @@ DEFAULT_SETTINGS = {
     'time_wasted_seconds': 0,
     'auto_convert_anim_rig': False,
     'skip_non_player_anim_replace': False,
+    'cache_scraper_enabled': True,
     'scraper_blacklist': [],
     'subplace_blacklist': [],
     'subplace_blacklist_mode': 'block',
@@ -1082,6 +1084,15 @@ class ConfigManager:
         self._save_settings()
 
     @property
+    def suppress_auth_cookie_warning(self) -> bool:
+        return bool(self.settings.get('suppress_auth_cookie_warning', True))
+
+    @suppress_auth_cookie_warning.setter
+    def suppress_auth_cookie_warning(self, value: bool):
+        self.settings['suppress_auth_cookie_warning'] = bool(value)
+        self._save_settings()
+
+    @property
     def upstream_transport_mode(self) -> str:
         mode = str(self.settings.get('upstream_transport_mode', 'auto') or 'auto').lower()
         valid = {'auto', 'direct_ip', 'system_proxy', 'http_connect', 'socks5'}
@@ -1333,6 +1344,15 @@ class ConfigManager:
     @skip_non_player_anim_replace.setter
     def skip_non_player_anim_replace(self, value: bool):
         self.settings['skip_non_player_anim_replace'] = value
+        self._save_settings()
+
+    @property
+    def cache_scraper_enabled(self) -> bool:
+        return bool(self.settings.get('cache_scraper_enabled', True))
+
+    @cache_scraper_enabled.setter
+    def cache_scraper_enabled(self, value: bool):
+        self.settings['cache_scraper_enabled'] = bool(value)
         self._save_settings()
 
     @property

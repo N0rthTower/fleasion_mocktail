@@ -42,6 +42,34 @@ logger = logging.getLogger(__name__)
 _ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 _GZIP_MAGIC = b'\x1f\x8b'
 
+
+def _get_asset_id(item):
+    """Extract asset ID from a batch item.
+
+    Some clients (e.g. Mocktail) nest the asset ID under ``asset.assetId``
+    rather than at the top level.  Check both.
+    """
+    if not isinstance(item, dict):
+        return None
+    aid = item.get('assetId')
+    if aid is None:
+        asset = item.get('asset')
+        if isinstance(asset, dict):
+            aid = asset.get('assetId')
+    # Normalize (same logic as TextureStripper._normalize_asset_id): strings of
+    # digits become ints, bools/ints pass through, everything else as-is.
+    if isinstance(aid, bool):
+        return aid
+    if isinstance(aid, int):
+        return aid
+    if isinstance(aid, str) and aid.isdigit():
+        try:
+            return int(aid)
+        except ValueError:
+            return aid
+    return aid
+
+
 _TEXPACK_SLOT_NAMES = {
     0: 'Color',
     1: 'Normal',
@@ -1210,9 +1238,16 @@ class TextureStripper:
         try:
             data = _loads(body)
         except Exception:
-            return body
+            return body, body
+        # Roblox's /assets/batch endpoint wraps bodies as {"assets": [...]}
+        # on some clients.  Normalize to a list so the rest of the logic
+        # works unchanged; we re-wrap before returning.
+        _dict_wrapper: dict | None = None
+        if isinstance(data, dict) and isinstance(data.get('assets'), list):
+            _dict_wrapper = data
+            data = data['assets']
         if not isinstance(data, list):
-            return body
+            return body, body
         self._register_batch(batch_id)
         # The server's tuple may have been read just before a UI config toggle.
         # Resolve it again after synchronizing the generation so this batch is
@@ -1358,7 +1393,7 @@ class TextureStripper:
             if not isinstance(e, dict):
                 continue
             map_index = _texpack_request_slots.get(old_idx)
-            aid = self._normalize_asset_id(e.get('assetId'))
+            aid = _get_asset_id(e)
             slot_key = f'{aid}:{map_index}' if (aid is not None and map_index is not None) else None
             wildcard_key = f'TexturePack:{map_index}' if map_index is not None else None
             replacement_keys = (
@@ -1442,7 +1477,7 @@ class TextureStripper:
         for idx, e in enumerate(data):
             if not isinstance(e, dict):
                 continue
-            aid_raw = e.get('assetId')
+            aid_raw = _get_asset_id(e)
             aid = self._normalize_asset_id(aid_raw)
             req_id = e.get('requestId')
             type_keys = self._get_type_keys(e)
@@ -1544,7 +1579,13 @@ class TextureStripper:
                             modified = True
                             continue  # Skip the usual e['assetId'] = replacement_id logic
 
-                e['assetId'] = replacement_id
+                # Some clients nest assetId under asset.assetId — write to the
+                # matching location so Roblox sees the rewritten ID.
+                asset_node = e.get('asset')
+                if isinstance(asset_node, dict):
+                    asset_node['assetId'] = replacement_id
+                else:
+                    e['assetId'] = replacement_id
                 id_swapped[idx] = aid_raw
                 slot_info = f' (slot {map_index})' if (slot_key and slot_key == matched) else ''
                 log_buffer.log('Replacer', f'Replaced {aid} -> {replacement_id}{slot_info}')
@@ -1665,15 +1706,37 @@ class TextureStripper:
                     )
 
         if modified:
-            result = _dumps(data)
-            # Build scraper body: same structure but with original IDs restored
-            # so the cache scraper stores content under the original asset IDs.
-            if id_swapped:
-                for i, orig_aid in id_swapped.items():
-                    data[i]['assetId'] = orig_aid
-                scraper_body = _dumps(data)
+            # Re-wrap into dict container if the original body was wrapped.
+            if _dict_wrapper is not None:
+                _dict_wrapper['assets'] = data
+                result = _dumps(_dict_wrapper)
+                if id_swapped:
+                    for i, orig_aid in id_swapped.items():
+                        item_i = data[i]
+                        asset_node = item_i.get('asset')
+                        if isinstance(asset_node, dict):
+                            asset_node['assetId'] = orig_aid
+                        else:
+                            item_i['assetId'] = orig_aid
+                    _dict_wrapper['assets'] = data
+                    scraper_body = _dumps(_dict_wrapper)
+                else:
+                    scraper_body = result
             else:
-                scraper_body = result
+                result = _dumps(data)
+                # Build scraper body: same structure but with original IDs restored
+                # so the cache scraper stores content under the original asset IDs.
+                if id_swapped:
+                    for i, orig_aid in id_swapped.items():
+                        item_i = data[i]
+                        asset_node = item_i.get('asset')
+                        if isinstance(asset_node, dict):
+                            asset_node['assetId'] = orig_aid
+                        else:
+                            item_i['assetId'] = orig_aid
+                    scraper_body = _dumps(data)
+                else:
+                    scraper_body = result
             return result, scraper_body
         return body, body
 
@@ -1689,6 +1752,10 @@ class TextureStripper:
             resp_data = _loads(resp_body)
         except Exception:
             return
+        # Roblox's /assets/batch endpoint wraps bodies as {"assets": [...]}
+        # on some clients.  Normalize to a list.
+        if isinstance(resp_data, dict) and isinstance(resp_data.get('assets'), list):
+            resp_data = resp_data['assets']
         if not isinstance(resp_data, list):
             return
 
@@ -1701,6 +1768,8 @@ class TextureStripper:
         if req_body:
             try:
                 req_data = _loads(req_body)
+                if isinstance(req_data, dict) and isinstance(req_data.get('assets'), list):
+                    req_data = req_data['assets']
                 if isinstance(req_data, list):
                     for req_item in req_data:
                         if isinstance(req_item, dict):
@@ -1786,7 +1855,7 @@ class TextureStripper:
                 req_item = (
                     req_data[idx] if idx < len(req_data) and isinstance(req_data[idx], dict) else {}
                 )
-                aid = self._normalize_asset_id(req_item.get('assetId'))
+                aid = _get_asset_id(req_item)
                 map_index = _texpack_request_slots.get(idx)
 
                 if location and not pending_key:
@@ -2406,7 +2475,7 @@ class TextureStripper:
         for item in data:
             if not isinstance(item, dict):
                 continue
-            aid = self._normalize_asset_id(item.get('assetId'))
+            aid = _get_asset_id(item)
             if not isinstance(aid, int):
                 continue
             asset_counts[aid] = asset_counts.get(aid, 0) + 1
@@ -2420,7 +2489,7 @@ class TextureStripper:
             for item in data:
                 if not isinstance(item, dict):
                     continue
-                aid = self._normalize_asset_id(item.get('assetId'))
+                aid = _get_asset_id(item)
                 if not isinstance(aid, int) or aid in texpack_ids:
                     continue
                 if asset_counts.get(aid, 0) > 1 and (
@@ -2437,7 +2506,7 @@ class TextureStripper:
         for idx, item in enumerate(data):
             if not isinstance(item, dict):
                 continue
-            aid = self._normalize_asset_id(item.get('assetId'))
+            aid = _get_asset_id(item)
             if not isinstance(aid, int) or aid not in texpack_ids:
                 continue
 
@@ -2464,7 +2533,7 @@ class TextureStripper:
         return result
 
     def _should_remove(self, e: dict, removals: set, map_index: int | None = None) -> bool:
-        aid = self._normalize_asset_id(e.get('assetId'))
+        aid = _get_asset_id(e)
         if map_index is None:
             map_index = self._get_texpack_map_index(e)
         if aid is not None and map_index is not None:

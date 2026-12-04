@@ -571,6 +571,9 @@ class SystemTray:
         if scraper is not None:
             scraper.set_enabled(enabled)
 
+        # Persist the toggle so it survives Fleasion restarts.
+        self.config_manager.cache_scraper_enabled = enabled
+
         if hasattr(self, 'cache_scraper_action'):
             self.cache_scraper_action.blockSignals(True)
             self.cache_scraper_action.setChecked(enabled)

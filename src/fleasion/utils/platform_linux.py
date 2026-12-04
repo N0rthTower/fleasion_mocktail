@@ -16,7 +16,16 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
+
+try:
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - YAML is a hard dependency
+    yaml = None
+
+if TYPE_CHECKING:
+    import threading
+    from collections.abc import Callable
 
 from ..localization import tr
 from .linux_clients import (
@@ -480,6 +489,123 @@ def wait_for_roblox_exit(timeout: float = 10.0) -> bool:
     return False
 
 
+def relaunch_roblox_with_proxy_env(
+    proxy_url: str,
+    launch_target: str | None = None,
+    *,
+    force: bool = False,
+    cancel_event: threading.Event | None = None,
+    source_exe_path: Path | None = None,
+    player_already_stopped: bool = False,
+    prepare_launch: Callable[[Path], bool] | None = None,
+) -> bool:
+    """Relaunch the selected Linux client with proxy environment variables.
+
+    Native (non-Flatpak) clients like Mocktail do not inherit environment
+    variables from ``systemctl --user set-environment`` unless they are
+    launched by systemd after the drop-in is written.  Fleasion therefore
+    terminates any running client and starts it directly with the proxy
+    environment variables so traffic flows through the local Env Proxy.
+
+    Flatpak clients are armed via ``flatpak override`` and are not relaunched
+    here; their sandbox picks up the override on the next normal launch.
+    """
+    installation = get_selected_linux_client_installation()
+    if installation is None or installation.client.is_flatpak:
+        if installation is None:
+            log_buffer.log('Launcher', 'Linux Env Proxy relaunch skipped: no client installed')
+        else:
+            log_buffer.log(
+                'Launcher',
+                f'{installation.client.display_name} is Flatpak; env proxy is armed via flatpak override',
+            )
+        return False
+
+    if _cancelled(cancel_event):
+        return False
+
+    if not player_already_stopped and is_roblox_running():
+        terminate_roblox()
+        if not wait_for_roblox_exit():
+            log_buffer.log('Launcher', 'Linux client did not exit before Env Proxy relaunch')
+            return False
+
+    if _cancelled(cancel_event):
+        return False
+
+    if prepare_launch is not None:
+        exe_path = source_exe_path or _mocktail_executable()
+        if exe_path is not None and not _run_prepare_launch(prepare_launch, exe_path):
+            return False
+
+    proxy_env = _proxy_environment_for_installation(installation, proxy_url)
+    env = os.environ.copy()
+    env.update(proxy_env)
+
+    executable = installation.executable or _mocktail_executable()
+    if executable is None or not executable.is_file():
+        log_buffer.log(
+            'Launcher',
+            f'{installation.client.display_name} executable not found',
+        )
+        return False
+
+    command = [str(executable)]
+    if launch_target:
+        command.append(launch_target)
+
+    log_buffer.log(
+        'Launcher',
+        f'Launching {installation.client.display_name} through Fleasion Env Proxy: {executable}',
+    )
+
+    try:
+        subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        log_buffer.log('Launcher', f'Linux Env Proxy relaunch failed: {exc}')
+        return False
+
+    return True
+
+
+def _cancelled(cancel_event: threading.Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _run_prepare_launch(prepare_launch: Callable[[Path], bool], exe_path: Path) -> bool:
+    try:
+        if not prepare_launch(exe_path):
+            log_buffer.log(
+                'Launcher',
+                'Linux Env Proxy relaunch skipped: launch preparation failed',
+            )
+            return False
+    except Exception as exc:
+        log_buffer.log(
+            'Launcher',
+            f'Linux Env Proxy launch preparation failed: {type(exc).__name__}: {exc}',
+        )
+        return False
+    return True
+
+
+def _mocktail_executable() -> Path | None:
+    """Return the Mocktail executable path, or None if not on PATH."""
+    from .linux_clients import MOCKTAIL_CLIENT
+
+    if not MOCKTAIL_CLIENT.executable_name:
+        return None
+    found = shutil.which(MOCKTAIL_CLIENT.executable_name)
+    return Path(found) if found else None
+
+
 def _delete_path(path: Path, messages: list[str], label: str) -> None:
     if not path.exists():
         messages.append(f'{label} already deleted')
@@ -620,7 +746,12 @@ def delete_cache() -> list[str]:
 
 
 def find_roblox_resource_dirs(include_studio: bool = True) -> list[Path]:
-    """Return resource roots for only the selected Linux client."""
+    """Return resource roots for only the selected Linux client.
+
+    For Mocktail, the active payload's assets directory is included so that
+    CA patching reaches the ssl/cacert.pem bundle Mocktail actually trusts at
+    runtime, rather than only the asset_overlay and exe directories.
+    """
     found: list[Path] = []
     seen: set[str] = set()
 
@@ -641,6 +772,22 @@ def find_roblox_resource_dirs(include_studio: bool = True) -> list[Path]:
     for resource_root in resource_roots:
         resource_root.mkdir(parents=True, exist_ok=True)
         _add(resource_root)
+
+    # Mocktail's active runtime SSL bundle lives under the current payload's
+    # assets directory, not under asset_overlay or exe.  Include it so CA
+    # patching and health checks reach the bundle Mocktail actually uses.
+    if installation.key == MOCKTAIL_CLIENT.key:
+        manifest = MOCKTAIL_DATA_DIR / 'current.json'
+        try:
+            payload = json.loads(manifest.read_text(encoding='utf-8'))
+            payload_id = payload.get('payload_id') if isinstance(payload, dict) else None
+        except OSError, UnicodeError, json.JSONDecodeError, ValueError:
+            payload_id = None
+        if payload_id:
+            payload_assets = MOCKTAIL_DATA_DIR / 'payloads' / str(payload_id) / 'assets'
+            if payload_assets.is_dir():
+                payload_assets.mkdir(parents=True, exist_ok=True)
+                _add(payload_assets)
     return found
 
 
@@ -998,7 +1145,9 @@ def set_linux_client_env_proxy_override(
                 timeout=10,
             )
         except Exception as exc:
-            log_buffer.log('Launcher', f'Could not arm {installation.display_name} Env Proxy: {exc}')
+            log_buffer.log(
+                'Launcher', f'Could not arm {installation.display_name} Env Proxy: {exc}'
+            )
             return False
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
@@ -1015,6 +1164,13 @@ def set_linux_client_env_proxy_override(
         # session.  The client may need to be restarted for the override to
         # take effect.
         if not _arm_native_linux_client_env_proxy(installation, proxy_env):
+            return False
+        # Mocktail ignores HTTP_PROXY env vars (use_system_proxy: false) and
+        # instead routes Roblox traffic via its integrations.fleasion config in
+        # config.yaml.  Write that so Mocktail talks to Fleasion's local proxy.
+        if installation.key == MOCKTAIL_CLIENT.key and not write_mocktail_fleasion_config(
+            proxy_url
+        ):
             return False
 
     _active_linux_proxy_client_key = installation.key
@@ -1058,7 +1214,9 @@ def clear_linux_client_env_proxy_override(*, client_key: str | None = None) -> b
                 timeout=10,
             )
         except Exception as exc:
-            log_buffer.log('Launcher', f'Could not disarm {installation.display_name} Env Proxy: {exc}')
+            log_buffer.log(
+                'Launcher', f'Could not disarm {installation.display_name} Env Proxy: {exc}'
+            )
             return False
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
@@ -1075,8 +1233,17 @@ def clear_linux_client_env_proxy_override(*, client_key: str | None = None) -> b
         _active_linux_proxy_client_key = None
     if _read_linux_proxy_override_state() == key:
         _write_linux_proxy_override_state(None)
+
+    _clear_mocktail_fleasion_config_for_client(key)
+
     log_buffer.log('Launcher', f'Disarmed {installation.display_name} Env Proxy')
     return True
+
+
+def _clear_mocktail_fleasion_config_for_client(client_key: str) -> None:
+    """Disable Mocktail's Fleasion config block if the cleared client is Mocktail."""
+    if client_key == MOCKTAIL_CLIENT.key:
+        clear_mocktail_fleasion_config()
 
 
 def _env_proxy_dropin_path(client_key: str) -> Path:
@@ -1209,6 +1376,180 @@ def set_mocktail_env_proxy_override(proxy_url: str) -> bool:
 def clear_mocktail_env_proxy_override() -> bool:
     """Backward-compatible explicit Mocktail override cleanup helper."""
     return clear_linux_client_env_proxy_override(client_key='mocktail')
+
+
+def write_mocktail_fleasion_config(proxy_url: str) -> bool:
+    """Write Mocktail's config.yaml so it routes Roblox traffic through Fleasion.
+
+    Mocktail ignores ``HTTP_PROXY``/``HTTPS_PROXY`` environment variables
+    (``network.use_system_proxy: false``) and instead uses its own
+    ``integrations.fleasion`` block in ``config.yaml`` to connect directly to
+    Fleasion's local Env Proxy port.  Without this block, Mocktalk sends Roblox
+    traffic straight to Roblox's servers and Fleasion sees nothing.
+    """
+    if yaml is None:
+        log_buffer.log(
+            'Launcher',
+            'Cannot write Mocktail Fleasion config: PyYAML is not installed',
+        )
+        return False
+
+    try:
+        port = proxy_url.rsplit(':', 1)[-1]
+        int(port)  # validate it is a numeric port
+    except (ValueError, IndexError):
+        log_buffer.log(
+            'Launcher',
+            f'Cannot write Mocktail Fleasion config: invalid proxy URL {proxy_url!r}',
+        )
+        return False
+
+    config_file = MOCKTAIL_CONFIG_FILE
+    try:
+        if config_file.exists():
+            try:
+                config = yaml.safe_load(config_file.read_text(encoding='utf-8')) or {}
+            except yaml.YAMLError:
+                config = {}
+        else:
+            config = {}
+    except OSError as exc:
+        log_buffer.log(
+            'Launcher',
+            f'Cannot read Mocktail config {config_file}: {exc}',
+        )
+        return False
+
+    if not isinstance(config, dict):
+        config = {}
+
+    integrations = config.get('integrations')
+    if not isinstance(integrations, dict):
+        integrations = {}
+        config['integrations'] = integrations
+
+    fleasion = integrations.get('fleasion')
+    if not isinstance(fleasion, dict):
+        fleasion = {}
+        integrations['fleasion'] = fleasion
+
+    fleasion['enabled'] = True
+    fleasion['proxy_mode'] = 'env'
+    fleasion['proxy_port'] = int(port)
+
+    ca_cert_path = CONFIG_DIR / 'proxy_ca' / 'ca.crt'
+    if ca_cert_path.is_file():
+        fleasion['ca_certificate'] = str(ca_cert_path)
+    else:
+        log_buffer.log(
+            'Launcher',
+            f'Mocktail Fleasion config: CA cert not found at {ca_cert_path}; omitting ca_certificate',
+        )
+
+    # Mocktail rejects a boolean graphics.vsync; it requires a string
+    # ('auto', 'on', or 'off').  Normalize it so Mocktail does not refuse
+    # to load its own config on the next launch.
+    graphics = config.get('graphics')
+    if not isinstance(graphics, dict):
+        graphics = {}
+        config['graphics'] = graphics
+    vsync = graphics.get('vsync')
+    if not isinstance(vsync, str) or vsync not in {'auto', 'on', 'off'}:
+        graphics['vsync'] = 'off'
+
+    try:
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = config_file.with_name(f'.{config_file.name}.{os.getpid()}.tmp')
+        try:
+            temporary.write_text(
+                yaml.safe_dump(config, default_flow_style=False, sort_keys=False),
+                encoding='utf-8',
+            )
+            temporary.chmod(0o600)
+            temporary.replace(config_file)
+        finally:
+            temporary.unlink(missing_ok=True)
+        log_buffer.log(
+            'Launcher',
+            f'Wrote Mocktail Fleasion integration to {config_file} (proxy_port={port})',
+        )
+        return True
+    except OSError as exc:
+        log_buffer.log(
+            'Launcher',
+            f'Cannot write Mocktail config {config_file}: {exc}',
+        )
+        return False
+
+
+def clear_mocktail_fleasion_config() -> bool:
+    """Disable Mocktail's Fleasion integration so it stops routing through Fleasion.
+
+    Called on proxy shutdown so Mocktail does not keep trying to connect to a
+    Fleasion proxy that is no longer running.  Sets ``integrations.fleasion.enabled``
+    to ``false`` rather than removing the block, so Mocktail's config remains
+    valid and can be re-enabled later.
+    """
+    if yaml is None:
+        log_buffer.log(
+            'Launcher',
+            'Cannot clear Mocktail Fleasion config: PyYAML is not installed',
+        )
+        return False
+
+    config_file = MOCKTAIL_CONFIG_FILE
+    if not config_file.is_file():
+        return True
+
+    try:
+        raw = config_file.read_text(encoding='utf-8')
+    except OSError as exc:
+        log_buffer.log(
+            'Launcher',
+            f'Cannot read Mocktail config {config_file}: {exc}',
+        )
+        return False
+
+    try:
+        config = yaml.safe_load(raw) or {}
+    except yaml.YAMLError:
+        log_buffer.log(
+            'Launcher',
+            f'Cannot clear Mocktail Fleasion config: invalid YAML in {config_file}',
+        )
+        return False
+
+    ok = True
+    if isinstance(config, dict):
+        integrations = config.get('integrations')
+        if isinstance(integrations, dict):
+            fleasion = integrations.get('fleasion')
+            if isinstance(fleasion, dict):
+                fleasion['enabled'] = False
+                try:
+                    config_file.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = config_file.with_name(f'.{config_file.name}.{os.getpid()}.tmp')
+                    try:
+                        temporary.write_text(
+                            yaml.safe_dump(config, default_flow_style=False, sort_keys=False),
+                            encoding='utf-8',
+                        )
+                        temporary.chmod(0o600)
+                        temporary.replace(config_file)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    log_buffer.log(
+                        'Launcher',
+                        f'Disabled Mocktail Fleasion integration in {config_file}',
+                    )
+                except OSError as exc:
+                    log_buffer.log(
+                        'Launcher',
+                        f'Cannot write Mocktail config {config_file}: {exc}',
+                    )
+                    ok = False
+
+    return ok
 
 
 def _set_default_roblox_uri_handler(desktop_id: str) -> bool:

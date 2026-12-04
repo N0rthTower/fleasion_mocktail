@@ -172,6 +172,163 @@ def test_find_sober_resource_dirs_prefers_asset_overlay(tmp_path, monkeypatch):
     assert platform_linux.find_roblox_resource_dirs() == [overlay, legacy]
 
 
+def test_find_mocktail_resource_dirs_includes_active_payload_assets(tmp_path, monkeypatch):
+    """Mocktail resource dirs include the active payload's assets directory."""
+    from fleasion.utils.paths import USER_HOME
+
+    installation = LinuxClientInstallation(
+        client=MOCKTAIL_CLIENT,
+        paths=MOCKTAIL_CLIENT.paths(home=tmp_path, environ={}),
+        executable=None,
+    )
+    data_dir = installation.paths.data_root
+    overlay, legacy = installation.paths.resource_roots
+    overlay.mkdir(parents=True)
+    legacy.mkdir(parents=True)
+
+    # Write current.json pointing to an active payload with assets/ssl/cacert.pem
+    payload_id = 'test-payload-123'
+    payload_dir = data_dir / 'payloads' / payload_id / 'assets' / 'ssl'
+    payload_dir.mkdir(parents=True)
+    (payload_dir / 'cacert.pem').write_text('test-cert-data')
+    (data_dir / 'current.json').write_text(__import__('json').dumps({'payload_id': payload_id}))
+
+    monkeypatch.setattr(
+        platform_linux,
+        'get_selected_linux_client_installation',
+        lambda: installation,
+    )
+    monkeypatch.setattr(platform_linux, 'USER_HOME', tmp_path)
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_DATA_DIR', data_dir)
+
+    dirs = platform_linux.find_roblox_resource_dirs()
+    assert data_dir / 'payloads' / payload_id / 'assets' in dirs
+    assert dirs.count(data_dir / 'payloads' / payload_id / 'assets') == 1
+
+
+def test_find_mocktail_resource_dirs_without_current_json(tmp_path, monkeypatch):
+    """Mocktail resource dirs fall back gracefully when current.json is absent."""
+    installation = LinuxClientInstallation(
+        client=MOCKTAIL_CLIENT,
+        paths=MOCKTAIL_CLIENT.paths(home=tmp_path, environ={}),
+        executable=None,
+    )
+    data_dir = installation.paths.data_root
+    overlay, legacy = installation.paths.resource_roots
+    overlay.mkdir(parents=True)
+    legacy.mkdir(parents=True)
+
+    monkeypatch.setattr(
+        platform_linux,
+        'get_selected_linux_client_installation',
+        lambda: installation,
+    )
+    monkeypatch.setattr(platform_linux, 'USER_HOME', tmp_path)
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_DATA_DIR', data_dir)
+
+    dirs = platform_linux.find_roblox_resource_dirs()
+    assert dirs == [overlay, legacy]
+
+
+def test_relaunch_roblox_with_proxy_env_skips_flatpak(monkeypatch):
+    """Flatpak clients are not relaunched; flatpak override handles them."""
+    called = []
+
+    def fake_terminate():
+        called.append('terminate')
+        return True
+
+    def fake_wait():
+        return True
+
+    flat_installation = _flatpak_installation(SOBER_CLIENT, Path('/tmp'))
+
+    def fake_get_selected():
+        return flat_installation
+
+    monkeypatch.setattr(platform_linux, 'get_selected_linux_client_installation', fake_get_selected)
+    monkeypatch.setattr(platform_linux, 'terminate_roblox', fake_terminate)
+    monkeypatch.setattr(platform_linux, 'wait_for_roblox_exit', fake_wait)
+
+    result = platform_linux.relaunch_roblox_with_proxy_env(
+        'http://127.0.0.1:58443',
+        force=True,
+    )
+    assert result is False
+    assert called == []
+
+
+def test_relaunch_roblox_with_proxy_env_launches_mocktail_with_proxy_env(tmp_path, monkeypatch):
+    """Mocktail is terminated and relaunched with proxy environment variables."""
+    from fleasion.utils.linux_clients import MOCKTAIL_CLIENT
+
+    launched = []
+
+    class FakePopen:
+        def __init__(self, args, env, **kwargs):
+            launched.append((args, dict(env)))
+
+    installation = LinuxClientInstallation(
+        client=MOCKTAIL_CLIENT,
+        paths=MOCKTAIL_CLIENT.paths(home=tmp_path, environ={}),
+        executable=Path('/usr/bin/mocktail'),
+    )
+
+    def fake_get_selected():
+        return installation
+
+    def fake_is_running():
+        return False
+
+    def fake_terminate():
+        return True
+
+    def fake_wait():
+        return True
+
+    monkeypatch.setattr(platform_linux, 'get_selected_linux_client_installation', fake_get_selected)
+    monkeypatch.setattr(platform_linux, 'is_roblox_running', fake_is_running)
+    monkeypatch.setattr(platform_linux, 'terminate_roblox', fake_terminate)
+    monkeypatch.setattr(platform_linux, 'wait_for_roblox_exit', fake_wait)
+    monkeypatch.setattr(platform_linux.subprocess, 'Popen', FakePopen)
+    monkeypatch.setattr(platform_linux, 'USER_HOME', tmp_path)
+
+    result = platform_linux.relaunch_roblox_with_proxy_env(
+        'http://127.0.0.1:58443',
+        force=True,
+    )
+    assert result is True
+    assert len(launched) == 1
+    args, env = launched[0]
+    assert args == ['/usr/bin/mocktail']
+    assert env.get('HTTP_PROXY') == 'http://127.0.0.1:58443'
+    assert env.get('HTTPS_PROXY') == 'http://127.0.0.1:58443'
+    assert env.get('http_proxy') == 'http://127.0.0.1:58443'
+    assert env.get('https_proxy') == 'http://127.0.0.1:58443'
+
+
+def test_write_mocktail_fleasion_config_writes_integration_block(tmp_path, monkeypatch):
+    """write_mocktail_fleasion_config writes enabled fleasion integration with ca_certificate."""
+    import yaml
+
+    config_file = tmp_path / 'config.yaml'
+    config_file.write_text('version: 1\n', encoding='utf-8')
+
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_CONFIG_FILE', config_file)
+    monkeypatch.setattr(platform_linux, 'CONFIG_DIR', tmp_path / 'Fleasion')
+    (tmp_path / 'Fleasion' / 'proxy_ca').mkdir(parents=True)
+    (tmp_path / 'Fleasion' / 'proxy_ca' / 'ca.crt').write_text('test-ca-cert', encoding='utf-8')
+
+    assert platform_linux.write_mocktail_fleasion_config('http://127.0.0.1:58443')
+
+    config = yaml.safe_load(config_file.read_text(encoding='utf-8'))
+    fleasion = config['integrations']['fleasion']
+    assert fleasion['enabled'] is True
+    assert fleasion['proxy_mode'] == 'env'
+    assert fleasion['proxy_port'] == 58443
+    assert fleasion['ca_certificate'] == str(tmp_path / 'Fleasion' / 'proxy_ca' / 'ca.crt')
+
+
 def test_global_settings_discovery_uses_selected_descriptor_paths(tmp_path, monkeypatch):
     installation = _flatpak_installation(SOBER_CLIENT, tmp_path)
     installation.paths.data_root.mkdir(parents=True)
@@ -621,7 +778,9 @@ def test_native_env_proxy_override_updates_os_environ(tmp_path, monkeypatch):
 
     assert platform_linux.clear_mocktail_env_proxy_override()
     for name in proxy_names:
-        assert name not in platform_linux.os.environ, f'{name} still present in os.environ after clear'
+        assert name not in platform_linux.os.environ, (
+            f'{name} still present in os.environ after clear'
+        )
 
 
 def test_open_folder_uses_detached_standard_user_launch(tmp_path, monkeypatch):
@@ -912,11 +1071,24 @@ def test_delete_cache_clears_mocktail_cache_dirs_excluding_payloads(tmp_path, mo
     assert not (data_root / 'android' / 'data' / 'http-wob').exists()
     assert not (data_root / 'android' / 'data' / 'sounds').exists()
     assert not (data_root / 'android' / 'data' / 'videos').exists()
-    assert not (data_root / 'android' / 'data' / 'sdcard' / 'Android' / 'data' / 'com.roblox.client' / 'cache').exists()
+    assert not (
+        data_root
+        / 'android'
+        / 'data'
+        / 'sdcard'
+        / 'Android'
+        / 'data'
+        / 'com.roblox.client'
+        / 'cache'
+    ).exists()
     assert not (data_root / 'android' / 'data' / 'files' / 'appData' / 'rbx-storage-sc').exists()
     assert not (data_root / 'android' / 'data' / 'files' / 'appData' / 'rbx-storage').exists()
-    assert not (data_root / 'android' / 'data' / 'files' / 'appData' / 'tmp-capture-storage').exists()
-    assert not (data_root / 'android' / 'data' / 'files' / 'appData' / 'ota_rbxm_decompressed_cache').exists()
+    assert not (
+        data_root / 'android' / 'data' / 'files' / 'appData' / 'tmp-capture-storage'
+    ).exists()
+    assert not (
+        data_root / 'android' / 'data' / 'files' / 'appData' / 'ota_rbxm_decompressed_cache'
+    ).exists()
     assert not (data_root / 'webview' / 'storage').exists()
     assert not (data_root / 'webview' / 'mediakeys').exists()
     assert not (data_root / 'android' / 'data' / 'ContentProvider_2149531').exists()
@@ -927,3 +1099,113 @@ def test_delete_cache_clears_mocktail_cache_dirs_excluding_payloads(tmp_path, mo
     assert (payloads / 'some-payload' / 'asset.bin').exists()
     assert shared_prefs.exists()
     assert (shared_prefs / 'prefs.xml').exists()
+
+
+def test_clear_mocktail_fleasion_config_disables_integration(tmp_path, monkeypatch):
+    """clear_mocktail_fleasion_config sets integrations.fleasion.enabled to false."""
+    import yaml
+
+    config_file = tmp_path / 'config.yaml'
+    config_file.write_text(
+        __import__('json').dumps(
+            {
+                'integrations': {
+                    'fleasion': {
+                        'enabled': True,
+                        'proxy_mode': 'env',
+                        'proxy_port': 58443,
+                        'ca_certificate': '/path/to/ca.crt',
+                    }
+                }
+            }
+        ),
+        encoding='utf-8',
+    )
+
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_CONFIG_FILE', config_file)
+
+    assert platform_linux.clear_mocktail_fleasion_config()
+
+    config = yaml.safe_load(config_file.read_text(encoding='utf-8'))
+    assert config['integrations']['fleasion']['enabled'] is False
+    assert config['integrations']['fleasion']['proxy_port'] == 58443
+
+
+def test_clear_mocktail_fleasion_config_no_config_file(tmp_path, monkeypatch):
+    """clear_mocktail_fleasion_config returns True when no config file exists."""
+    config_file = tmp_path / 'config.yaml'
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_CONFIG_FILE', config_file)
+    assert platform_linux.clear_mocktail_fleasion_config() is True
+
+
+def test_clear_mocktail_fleasion_config_no_integrations_block(tmp_path, monkeypatch):
+    """clear_mocktail_fleasion_config returns True when config has no integrations block."""
+    config_file = tmp_path / 'config.yaml'
+    config_file.write_text('version: 1\n', encoding='utf-8')
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_CONFIG_FILE', config_file)
+    assert platform_linux.clear_mocktail_fleasion_config() is True
+
+
+def test_clear_mocktail_fleasion_config_no_fleasion_block(tmp_path, monkeypatch):
+    """clear_mocktail_fleasion_config returns True when config has no fleasion block."""
+    import yaml
+
+    config_file = tmp_path / 'config.yaml'
+    config_file.write_text(
+        yaml.safe_dump({'integrations': {'other': {'enabled': True}}}, sort_keys=False),
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_CONFIG_FILE', config_file)
+    assert platform_linux.clear_mocktail_fleasion_config() is True
+
+
+def test_clear_linux_client_env_proxy_override_clears_mocktail_config(tmp_path, monkeypatch):
+    """Clearing Mocktail's env proxy override also disables its Fleasion config."""
+    import yaml
+
+    config_file = tmp_path / 'config.yaml'
+    config_file.write_text(
+        __import__('json').dumps(
+            {
+                'integrations': {
+                    'fleasion': {
+                        'enabled': True,
+                        'proxy_mode': 'env',
+                        'proxy_port': 58443,
+                    }
+                }
+            }
+        ),
+        encoding='utf-8',
+    )
+
+    monkeypatch.setattr(platform_linux, 'MOCKTAIL_CONFIG_FILE', config_file)
+
+    installation = LinuxClientInstallation(
+        client=MOCKTAIL_CLIENT,
+        paths=MOCKTAIL_CLIENT.paths(home=tmp_path, environ={}),
+        executable=None,
+    )
+
+    state_file = tmp_path / 'proxy-owner.json'
+    state_file.write_text('{"client": "mocktail"}\n', encoding='utf-8')
+
+    monkeypatch.setattr(platform_linux, '_installation_for_client_key', lambda key: installation)
+    monkeypatch.setattr(platform_linux, 'LINUX_PROXY_OVERRIDE_STATE', state_file)
+    monkeypatch.setattr(platform_linux, '_active_linux_proxy_client_key', 'mocktail')
+    monkeypatch.setattr(
+        platform_linux,
+        '_write_env_proxy_dropin',
+        lambda _key, _env: True,
+    )
+    monkeypatch.setattr(
+        platform_linux.subprocess,
+        'run',
+        lambda command, **_kwargs: platform_linux.subprocess.CompletedProcess(command, 0, '', ''),
+    )
+
+    assert platform_linux.clear_linux_client_env_proxy_override(client_key='mocktail')
+
+    config = yaml.safe_load(config_file.read_text(encoding='utf-8'))
+    assert config['integrations']['fleasion']['enabled'] is False
+    assert not state_file.exists()
